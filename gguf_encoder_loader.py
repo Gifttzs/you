@@ -37,27 +37,42 @@ def load_encoder(path: str | Path, device: str = "cpu") -> dict[str, torch.Tenso
     state_dict: dict[str, torch.Tensor] = {}
 
     for tensor in reader.tensors:
-        qt   = GGMLQuantizationType(tensor.tensor_type)
-        data = bytes(tensor.data)
+        qt = GGMLQuantizationType(tensor.tensor_type)
+
+        # tensor.data is a numpy memmap (float32/float16 for F32/F16, raw
+        # uint8 for every other type).  gguf's dequantize() needs an ndarray,
+        # not bytes, so keep it as an array all the way through.
+        data = np.asarray(tensor.data)
 
         if qt == GGMLQuantizationType.F32:
-            arr = np.frombuffer(data, dtype=np.float32)
+            arr = data.view(np.float32)
         elif qt == GGMLQuantizationType.F16:
-            arr = np.frombuffer(data, dtype=np.float16).astype(np.float32)
+            arr = data.view(np.float16).astype(np.float32)
         elif qt == GGMLQuantizationType.BF16:
-            u16 = np.frombuffer(data, dtype=np.uint16).astype(np.uint32)
+            u16 = data.view(np.uint16).astype(np.uint32)
             arr = (u16 << 16).view(np.float32)
         else:
             arr = gguf_dequantize(data, qt).astype(np.float32)
 
-        # GGUF stores dims innermost-first; reverse for PyTorch
-        shape = torch.Size(reversed(tensor.shape))
-        n     = shape.numel()
-        t     = torch.from_numpy(arr[:n].copy()).reshape(shape)
+        # GGUF stores dims innermost-first; reverse for PyTorch.
+        # tensor.shape holds numpy uint64 values -> cast to plain ints.
+        shape = torch.Size(int(d) for d in reversed(tensor.shape))
+        t     = torch.from_numpy(_fit(arr, shape))
 
         state_dict[tensor.name] = t.to(device)
 
     return state_dict
+
+
+def _fit(arr: np.ndarray, shape: torch.Size) -> np.ndarray:
+    """Trim block padding (if any) and reshape to `shape`."""
+    arr = np.atleast_2d(arr)
+    cols = shape[-1] if shape else arr.shape[-1]
+    if arr.shape[-1] > cols:          # rows padded up to a whole quant block
+        arr = arr[..., :cols]
+    out = np.ascontiguousarray(arr.reshape(tuple(shape)))
+    # F32/F16 tensors are views on a read-only memmap; torch needs writable
+    return out if out.flags.writeable else out.copy()
 
 
 # ---------------------------------------------------------------------------
