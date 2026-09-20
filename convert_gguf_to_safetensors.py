@@ -55,23 +55,40 @@ DTYPE_MAP = {
 # Dequantization
 # ---------------------------------------------------------------------------
 
-def _dequantize(raw_data: bytes | np.ndarray, qtype: int) -> np.ndarray:
-    """Return a float32 numpy array, dequantized from any GGUF qtype."""
-    qt = GGMLQuantizationType(qtype)
+def _dequantize(raw_data: np.ndarray, qtype: int) -> np.ndarray:
+    """Return a float32 numpy array, dequantized from any GGUF qtype.
+
+    `raw_data` must be the numpy array exposed by GGUFReader (float32/float16
+    for F32/F16, raw uint8 otherwise).  gguf's own dequantize() reshapes the
+    array it is handed, so passing bytes raises AttributeError.
+    """
+    qt   = GGMLQuantizationType(qtype)
+    data = np.asarray(raw_data)
 
     if qt == GGMLQuantizationType.F32:
-        return np.frombuffer(raw_data, dtype=np.float32)
+        return data.view(np.float32)
 
     if qt == GGMLQuantizationType.F16:
-        return np.frombuffer(raw_data, dtype=np.float16).astype(np.float32)
+        return data.view(np.float16).astype(np.float32)
 
     if qt == GGMLQuantizationType.BF16:
-        u16 = np.frombuffer(raw_data, dtype=np.uint16).astype(np.uint32)
+        u16 = data.view(np.uint16).astype(np.uint32)
         return (u16 << 16).view(np.float32)
 
     # All k-quant and legacy quant types
     from gguf.quants import dequantize
-    return dequantize(raw_data, qt).astype(np.float32)
+    return dequantize(data, qt).astype(np.float32)
+
+
+def _fit(arr: np.ndarray, shape: tuple[int, ...]) -> np.ndarray:
+    """Trim block padding (if any), reshape to `shape` and make it writable."""
+    arr  = np.atleast_2d(arr)
+    cols = shape[-1] if shape else arr.shape[-1]
+    if arr.shape[-1] > cols:          # rows padded up to a whole quant block
+        arr = arr[..., :cols]
+    out = np.ascontiguousarray(arr.reshape(shape))
+    # F32/F16 tensors are views on a read-only memmap; torch needs writable
+    return out if out.flags.writeable else out.copy()
 
 
 # ---------------------------------------------------------------------------
@@ -97,20 +114,17 @@ def convert(input_path: Path, output_path: Path, out_dtype: torch.dtype) -> None
     for idx, tensor in enumerate(reader.tensors, 1):
         name   = tensor.name
         qtype  = tensor.tensor_type
-        # GGUF stores dimensions innermost-first → reverse for PyTorch
-        shape  = torch.Size(reversed(tensor.shape))
+        # GGUF stores dimensions innermost-first → reverse for PyTorch.
+        # tensor.shape holds numpy uint64 values → cast to plain ints.
+        shape  = tuple(int(d) for d in reversed(tensor.shape))
         qt_str = GGMLQuantizationType(qtype).name
 
-        print(f"[{idx:>{len(str(total))}}/{total}]  {name}  {list(tensor.shape)} → {list(shape)}  ({qt_str})",
+        src_shape = [int(d) for d in tensor.shape]
+        print(f"[{idx:>{len(str(total))}}/{total}]  {name}  {src_shape} → {list(shape)}  ({qt_str})",
               end="", flush=True)
 
-        arr = _dequantize(bytes(tensor.data), qtype)
-
-        n_elems = 1
-        for s in shape:
-            n_elems *= s
-
-        t = torch.from_numpy(arr[:n_elems].copy()).reshape(shape).to(out_dtype)
+        arr = _dequantize(tensor.data, qtype)
+        t   = torch.from_numpy(_fit(arr, shape)).to(out_dtype)
         state_dict[name] = t
 
         mb = t.nelement() * t.element_size() / 1024**2
